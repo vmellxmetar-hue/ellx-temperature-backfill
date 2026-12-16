@@ -1,0 +1,70 @@
+name: Historical Open-Meteo Backfill
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: historical-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout backfill repository
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Read Luxembourg archives
+        uses: actions/checkout@v5
+        with:
+          repository: vmellxmetar-hue/ellx-metar
+          ref: main
+          path: lux-source
+          persist-credentials: false
+
+      - name: Read outstation archives
+        uses: actions/checkout@v5
+        with:
+          repository: vmellxmetar-hue/ellx-outstations
+          ref: main
+          path: outstation-source
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Collect historical temperatures
+        id: backfill
+        continue-on-error: true
+        timeout-minutes: 160
+        run: |
+          python backfill_temperature.py \
+            --lux lux-source \
+            --outstations outstation-source \
+            --budget 1000
+
+      - name: Save historical results
+        if: always()
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          if [ -d results ]; then
+            git add results
+            git diff --cached --quiet || (
+              git commit -m 'Save historical temperature backfill'
+              git push
+            )
+          fi
+
+      - name: Check backfill outcome
+        if: steps.backfill.outcome != 'success'
+        run: exit 1
