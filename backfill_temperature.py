@@ -1,27 +1,18 @@
-"""Independent, one-time historical temperature backfill."""
+"""One-time daily historical temperature collection."""
 import argparse
 import datetime as dt
 import json
 import math
 import pathlib
-import re
 import time
 import urllib.request
 import urllib.parse
 import urllib.error
-from collections import defaultdict
 
 UTC = dt.timezone.utc
+START = dt.date(2026, 11, 26)
 MODEL = "ecmwf_ifs"
-START = dt.datetime(2026, 11, 26, tzinfo=UTC).timestamp()
-ENDPOINT = "https://single-runs-api.open-meteo.com/v1/forecast"
-
-
-def timestamp(s):
-    d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
-    if d.tzinfo is None:
-        raise ValueError("Missing timezone")
-    return d.timestamp()
+ENDPOINT = "https://archive-api.open-meteo.com/v1/archive"
 
 
 def read(p):
@@ -32,285 +23,218 @@ def write(p, data):
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(
-        json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n",
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8"
     )
     tmp.replace(p)
 
 
-def identity(x):
-    return json.dumps(
-        [
-            x["issue"], x["start"], x["end"],
-            " ".join(x["raw"].split()).rstrip("=")
-        ],
-        ensure_ascii=False,
-        separators=(",", ":")
-    )
+def valid(v):
+    return type(v) in (int, float) and math.isfinite(v)
 
 
-def native_temperature(x):
-    return all(
-        re.search(
-            r"(?<!\S)T" + k + r"M?\d{2}/\d{4}Z(?=\s|=|$)",
-            x["raw"]
-        )
-        for k in ("N", "X")
-    )
-
-
-def retrieve(runstr, lat, lon):
+def retrieve(lat, lon, end):
     q = urllib.parse.urlencode({
         "latitude": lat,
         "longitude": lon,
-        "hourly": "temperature_2m",
+        "start_date": START.isoformat(),
+        "end_date": end.isoformat(),
+        "daily": "temperature_2m_min,temperature_2m_max",
         "timezone": "GMT",
-        "models": MODEL,
-        "run": runstr,
-        "forecast_days": 5
+        "temperature_unit": "celsius",
+        "models": MODEL
     })
 
     req = urllib.request.Request(
         ENDPOINT + "?" + q,
-        headers={"User-Agent": "ELLX-Historical-Temperature-Backfill"}
+        headers={"User-Agent": "ELLX-Historical-Temperature"}
     )
 
-    time.sleep(2)
-
-    with urllib.request.urlopen(req, timeout=60) as response:
+    with urllib.request.urlopen(req, timeout=30) as response:
         d = json.load(response)
 
     if d.get("utc_offset_seconds") != 0:
         raise ValueError("Unexpected timezone")
 
-    if d["hourly_units"]["temperature_2m"] != "°C":
-        raise ValueError("Unexpected temperature unit")
+    units = d["daily_units"]
 
-    ts = d["hourly"]["time"]
-    vs = d["hourly"]["temperature_2m"]
+    for k in ("temperature_2m_min", "temperature_2m_max"):
+        if units[k] != "°C":
+            raise ValueError("Unexpected temperature unit")
 
-    if len(ts) != len(vs):
-        raise ValueError("Mismatched hourly arrays")
+    daily = d["daily"]
+    dates = daily["time"]
+    lows = daily["temperature_2m_min"]
+    highs = daily["temperature_2m_max"]
 
-    hourly = {
-        t + "Z": v
-        for t, v in zip(ts, vs)
-        if type(v) in (int, float) and math.isfinite(v)
-    }
+    if not len(dates) == len(lows) == len(highs):
+        raise ValueError("Mismatched daily arrays")
 
-    if not hourly:
-        raise ValueError("No valid temperature samples")
+    values = {}
+
+    for day, low, high in zip(dates, lows, highs):
+        if valid(low) and valid(high) and low <= high:
+            values[day] = {
+                "min": low,
+                "max": high
+            }
+
+    if not values:
+        raise ValueError("No valid daily temperatures")
 
     return {
-        "source": "Open-Meteo",
+        "source": "Open-Meteo Historical Weather",
         "model": MODEL,
-        "model_run_utc": runstr + "Z",
+        "type": "historical_daily_estimate",
+        "timezone": "UTC",
+        "unit": "°C",
         "retrieved_utc": dt.datetime.now(UTC).isoformat(),
-        "hourly": hourly,
         "requested_coordinates": [lat, lon],
-        "grid_coordinates": [d.get("latitude"), d.get("longitude")]
+        "grid_coordinates": [
+            d.get("latitude"),
+            d.get("longitude")
+        ],
+        "daily": values
     }
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--lux", required=True, type=pathlib.Path)
-    p.add_argument("--outstations", required=True, type=pathlib.Path)
+    p.add_argument("--outstations", type=pathlib.Path)
     p.add_argument("--budget", type=int, default=1000)
     args = p.parse_args()
 
-    source_root = args.lux / "docs/test-v22"
-    coords = read(source_root / "temperature_airports.json")
+    coords = read(
+        args.lux / "docs/test-v22/temperature_airports.json"
+    )
 
     if len(coords) != 79:
         raise ValueError("Expected 79 airports")
 
+    end = dt.datetime.now(UTC).date() - dt.timedelta(days=1)
+
+    expected = {
+        (START + dt.timedelta(days=i)).isoformat()
+        for i in range((end - START).days + 1)
+    }
+
     root = pathlib.Path("results")
-    out = root / "temperature_associations"
-    cache = root / "temperature_backfill_runs"
-
+    out = root / "historical_daily"
     out.mkdir(parents=True, exist_ok=True)
-    cache.mkdir(parents=True, exist_ok=True)
 
-    jobs = defaultdict(list)
-    stores = {}
-    errors = []
+    errors = {}
     calls = 0
-    added = 0
-    preserved = 0
-    native = 0
-    stopped = None
-
-    for icao in coords:
-        dest = out / (icao + ".json")
-        stores[icao] = read(dest) if dest.exists() else {}
-
-        existing = (
-            source_root / "temperature_associations" / (icao + ".json")
-        )
-        original = read(existing) if existing.exists() else {}
-
-        source = (
-            args.lux / "docs"
-            if icao == "ELLX"
-            else args.outstations / "docs/outstations" / icao
-        )
-
-        rows = read(source / "taf_archive.json")
-
-        for x in rows:
-            issue, start, end = (
-                timestamp(x[k]) for k in ("issue", "start", "end")
-            )
-
-            if issue < START or issue > time.time():
-                continue
-
-            if not 0 < end - start <= 72 * 3600:
-                continue
-
-            key = identity(x)
-
-            if key in original or key in stores[icao]:
-                preserved += 1
-                continue
-
-            if native_temperature(x):
-                native += 1
-                continue
-
-            run = int((issue - 12 * 3600) // 21600) * 21600
-            jobs[(run, icao)].append(x)
-
-    pending = sum(len(v) for v in jobs.values())
+    stopped = False
 
     print(f"Airports: {len(coords)}", flush=True)
-    print(f"Existing associations preserved: {preserved}", flush=True)
-    print(f"Official TX/TN forecasts skipped: {native}", flush=True)
-    print(f"Pending TAFs: {pending}", flush=True)
-    print(f"Airport/run pairs: {len(jobs)}", flush=True)
+    print(f"Period: {START} to {end} UTC", flush=True)
+    print(f"Days per airport: {len(expected)}", flush=True)
 
-    for (run, icao), rows in sorted(jobs.items()):
-        runstr = dt.datetime.fromtimestamp(
-            run, UTC
-        ).strftime("%Y-%m-%dT%H:%M")
+    for attempt in range(1, 4):
+        for icao, (lat, lon) in coords.items():
+            dest = out / (icao + ".json")
+            old = read(dest) if dest.exists() else {}
 
-        f = cache / (icao + "_" + runstr.replace(":", "") + ".json")
+            if expected.issubset(old.get("daily", {})):
+                errors.pop(icao, None)
+                continue
 
-        try:
-            if f.exists():
-                s = read(f)
-            else:
-                if calls >= args.budget:
-                    stopped = "Request budget reached"
-                    break
-
-                calls += 1
-                lat, lon = coords[icao]
-                s = retrieve(runstr, lat, lon)
-                write(f, s)
-
-            for x in rows:
-                start, end = (
-                    timestamp(x[k]) for k in ("start", "end")
-                )
-
-                keys = [
-                    dt.datetime.fromtimestamp(h, UTC).strftime(
-                        "%Y-%m-%dT%H:%MZ"
-                    )
-                    for h in range(
-                        math.ceil(start / 3600) * 3600,
-                        math.ceil(end),
-                        3600
-                    )
-                ]
-
-                vals = {
-                    k: s["hourly"][k]
-                    for k in keys
-                    if k in s["hourly"]
-                }
-
-                if not vals:
-                    errors.append({
-                        "airport": icao,
-                        "issue": x["issue"],
-                        "error": "No samples within TAF validity"
-                    })
-                    continue
-
-                stores[icao][identity(x)] = {
-                    "taf": {
-                        k: x[k]
-                        for k in ("issue", "start", "end", "raw")
-                    },
-                    "source": "Open-Meteo",
-                    "model": MODEL,
-                    "model_run_utc": s["model_run_utc"],
-                    "retrieved_utc": s["retrieved_utc"],
-                    "snapshot": f.name,
-                    "backfill": True,
-                    "availability_assumption_hours": 12,
-                    "min": min(vals.values()),
-                    "max": max(vals.values()),
-                    "samples": len(vals),
-                    "expected_samples": len(keys),
-                    "partial": len(vals) != len(keys),
-                    "first_sample_utc": min(vals),
-                    "last_sample_utc": max(vals)
-                }
-
-                added += 1
-
-            write(out / (icao + ".json"), stores[icao])
-
-            print(f"{icao} {runstr}: saved", flush=True)
-
-        except urllib.error.HTTPError as e:
-            errors.append({
-                "airport": icao,
-                "run": runstr,
-                "error": str(e)
-            })
-
-            print(f"{icao} {runstr}: {e}", flush=True)
-
-            if e.code in (400, 401, 403, 429, 503):
-                stopped = f"Stopped safely after HTTP {e.code}"
+            if calls >= args.budget:
+                stopped = True
                 break
 
-        except Exception as e:
-            errors.append({
-                "airport": icao,
-                "run": runstr,
-                "error": str(e)
-            })
-            print(f"{icao} {runstr}: {e}", flush=True)
+            try:
+                calls += 1
+                time.sleep(2)
 
-    remaining = pending - added
+                data = retrieve(lat, lon, end)
+
+                merged = dict(old.get("daily", {}))
+                merged.update(data["daily"])
+                data["daily"] = merged
+
+                write(dest, data)
+
+                missing = expected - set(merged)
+
+                if missing:
+                    errors[icao] = (
+                        f"{len(missing)} missing dates"
+                    )
+                else:
+                    errors.pop(icao, None)
+
+                print(
+                    f"{icao}: {len(expected & set(merged))}"
+                    f"/{len(expected)} days saved",
+                    flush=True
+                )
+
+            except urllib.error.HTTPError as e:
+                errors[icao] = str(e)
+                print(f"{icao}: {e}", flush=True)
+
+                if e.code in (400, 401, 403, 429):
+                    stopped = True
+                    break
+
+            except Exception as e:
+                errors[icao] = str(e)
+                print(
+                    f"{icao}: attempt {attempt}: {e}",
+                    flush=True
+                )
+
+        if stopped:
+            break
+
+        if not errors:
+            break
+
+        if attempt < 3:
+            time.sleep(30)
+
+    complete = 0
+    covered = 0
+    total_days = 0
+    missing_airports = []
+
+    for icao in coords:
+        f = out / (icao + ".json")
+        days = read(f).get("daily", {}) if f.exists() else {}
+        count = len(expected & set(days))
+        total_days += count
+
+        if count:
+            covered += 1
+
+        if count == len(expected):
+            complete += 1
+        else:
+            missing_airports.append(icao)
 
     summary = {
-        "updated_utc": dt.datetime.now(UTC).isoformat(),
-        "start_date": "2026-11-26",
-        "airports": len(coords),
+        "source": "Open-Meteo Historical Weather",
         "model": MODEL,
-        "existing_preserved": preserved,
-        "official_temperature_skipped": native,
-        "new_associations": added,
-        "total_backfilled": sum(len(v) for v in stores.values()),
+        "start_date": START.isoformat(),
+        "end_date": end.isoformat(),
+        "updated_utc": dt.datetime.now(UTC).isoformat(),
+        "expected_airports": len(coords),
+        "covered_airports": covered,
+        "complete_airports": complete,
+        "expected_airport_days": len(coords) * len(expected),
+        "collected_airport_days": total_days,
         "requests": calls,
-        "remaining": remaining,
+        "missing_airports": missing_airports,
         "errors": errors,
-        "stopped": stopped,
-        "status": "complete" if remaining == 0 else "partial"
+        "status": "complete" if complete == 79 else "partial"
     }
 
     write(root / "backfill_status.json", summary)
-
     print(json.dumps(summary, indent=2), flush=True)
 
-    return int(remaining > 0 or bool(errors))
+    return int(complete != 79)
 
 
 if __name__ == "__main__":
