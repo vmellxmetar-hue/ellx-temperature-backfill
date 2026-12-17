@@ -2,19 +2,15 @@
   "source": "Open-Meteo Historical Weather",
   "model": "ecmwf_ifs",
   "start_date": "2026-11-26",
-  "end_date": "2026-12-15",
-  "updated_utc": "2026-12-16T18:06:30.749432+00:00",
+  "end_date": "2026-12-16",
+  "updated_utc": "2026-12-17T09:12:55.432277+00:00",
   "expected_airports": 79,
-  "covered_airports": 78,
-  "complete_airports": 78,
-  "expected_airport_days": 1580,
-  "collected_airport_days": 1560,
-  "requests": 103,
-  "missing_airports": [
-    "LIRI"
-  ],
-  "errors": {
-    "LIRI": "<urlopen error _ssl.c:994: The handshake operation timed out>"
-  },
-  "status": "partial"
+  "covered_airports": 79,
+  "complete_airports": 79,
+  "expected_airport_days": 1659,
+  "collected_airport_days": 1659,
+  "requests": 79,
+  "missing_airports": [],
+  "errors": {},
+  "status": "complete"
 }

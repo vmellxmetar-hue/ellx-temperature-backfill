@@ -4,7 +4,7 @@
   "type": "historical_daily_estimate",
   "timezone": "UTC",
   "unit": "°C",
-  "retrieved_utc": "2026-12-16T18:02:35.657809+00:00",
+  "retrieved_utc": "2026-12-17T09:08:20.265145+00:00",
   "requested_coordinates": [
     48.35,
     11.79
@@ -93,6 +93,10 @@
     "2026-12-15": {
       "min": -0.1,
       "max": 8.9
+    },
+    "2026-12-16": {
+      "min": -0.6,
+      "max": 5.3
     }
   }
 }
